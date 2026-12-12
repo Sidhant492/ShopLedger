@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { GeminiPromptRefinementError, refineReelPrompt } from '@/lib/gemini';
-import { recordGeminiUsageEvent } from '@/lib/reel-repository';
+import { beginGeminiUsageEvent, finalizeGeminiUsageEvent } from '@/lib/reel-repository';
 import { createRequestId, logApiFailure } from '@/lib/observability';
 import { checkWorkspaceRateLimit, workspaceRateLimitResponse } from '@/lib/rate-limit';
 import { getWorkspaceAccess, hasTrustedRequestOrigin, workspaceAccessError } from '@/lib/workspace';
@@ -55,43 +55,83 @@ export async function POST(request: Request) {
     }, { status: 400 });
   }
 
-  try {
-    let result;
-    try {
-      result = await refineReelPrompt({
-        topic,
-        audience,
-        tone,
-        ...(currentPrompt ? { currentPrompt } : {}),
-        ...(instruction ? { instruction } : {}),
-      });
-    } catch (error) {
-      if (error instanceof GeminiPromptRefinementError) {
-        await recordGeminiUsageEvent({
-          workspaceId: access.context.workspace.id,
-          requestId,
-          model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
-          status: 'failed',
-          ...error.usage,
-        });
-      }
-      throw error;
-    }
+  const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+  if (!process.env.GEMINI_API_KEY) {
+    return NextResponse.json({
+      error: 'PROMPT_REFINEMENT_UNAVAILABLE',
+      message: 'Gemini is not configured. Add the API key and try again.',
+      requestId,
+    }, { status: 503 });
+  }
 
-    await recordGeminiUsageEvent({
+  let usageEventId: string;
+  try {
+    usageEventId = await beginGeminiUsageEvent({
       workspaceId: access.context.workspace.id,
       requestId,
-      model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
-      status: 'succeeded',
-      ...result.usage,
+      sourceType: 'prompt_refinement',
+      model,
     });
-    return NextResponse.json({ message: result.message, prompt: result.prompt, requestId }, { headers: { 'cache-control': 'private, no-store' } });
   } catch (error) {
-    logApiFailure(requestId, '/api/prompts/refine POST', error);
+    logApiFailure(requestId, '/api/prompts/refine usage reservation', error);
+    return NextResponse.json({
+      error: 'PROMPT_REFINEMENT_USAGE_UNAVAILABLE',
+      message: 'Usage tracking is temporarily unavailable, so Gemini was not called. Please try again.',
+      requestId,
+    }, { status: 503 });
+  }
+
+  let result: Awaited<ReturnType<typeof refineReelPrompt>>;
+  try {
+    result = await refineReelPrompt({
+      topic,
+      audience,
+      tone,
+      ...(currentPrompt ? { currentPrompt } : {}),
+      ...(instruction ? { instruction } : {}),
+    });
+  } catch (error) {
+    try {
+      await finalizeGeminiUsageEvent({
+        workspaceId: access.context.workspace.id,
+        eventId: usageEventId,
+        status: 'failed',
+        ...(error instanceof GeminiPromptRefinementError
+          ? error.usage
+          : { geminiInputTokens: null, geminiOutputTokens: null, geminiTokens: null, usageComplete: false }),
+      });
+    } catch (usageError) {
+      logApiFailure(requestId, '/api/prompts/refine usage finalization', usageError);
+      return NextResponse.json({
+        error: 'PROMPT_REFINEMENT_USAGE_UNAVAILABLE',
+        message: 'The prompt could not be prepared and its usage record is still pending. Please try again later.',
+        requestId,
+      }, { status: 503 });
+    }
+
+    logApiFailure(requestId, '/api/prompts/refine Gemini', error);
     return NextResponse.json({
       error: 'PROMPT_REFINEMENT_UNAVAILABLE',
       message: 'Gemini could not prepare an updated prompt right now. Your idea and feedback are still here; try again.',
       requestId,
     }, { status: 503 });
   }
+
+  try {
+    await finalizeGeminiUsageEvent({
+      workspaceId: access.context.workspace.id,
+      eventId: usageEventId,
+      status: 'succeeded',
+      ...result.usage,
+    });
+  } catch (error) {
+    logApiFailure(requestId, '/api/prompts/refine usage finalization', error);
+    return NextResponse.json({
+      error: 'PROMPT_REFINEMENT_USAGE_UNAVAILABLE',
+      message: 'The prompt was prepared, but its usage record is still pending. Please try again later.',
+      requestId,
+    }, { status: 503 });
+  }
+
+  return NextResponse.json({ message: result.message, prompt: result.prompt, requestId }, { headers: { 'cache-control': 'private, no-store' } });
 }

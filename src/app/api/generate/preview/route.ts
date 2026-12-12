@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { createReelPlan, GeminiPlanGenerationError } from '@/lib/gemini';
-import { createWorkspacePlanPreview, recordGeminiUsageEvent } from '@/lib/reel-repository';
+import { beginGeminiUsageEvent, createWorkspacePlanPreview, finalizeGeminiUsageEvent } from '@/lib/reel-repository';
 import { createRequestId, logApiFailure } from '@/lib/observability';
 import { checkWorkspaceRateLimit, workspaceRateLimitResponse } from '@/lib/rate-limit';
 import { getWorkspaceAccess, hasTrustedRequestOrigin, workspaceAccessError } from '@/lib/workspace';
@@ -50,18 +50,89 @@ export async function POST(request: Request) {
     }, { status: 400 });
   }
 
+  const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+  if (!process.env.GEMINI_API_KEY) {
+    return NextResponse.json({
+      error: 'SCRIPT_PREVIEW_UNAVAILABLE',
+      message: 'Gemini is not configured. Add the API key and try again.',
+      requestId,
+    }, { status: 503 });
+  }
+
+  let usageEventId: string;
   try {
-    const wordsPerMinute = Number(process.env.ELEVENLABS_ESTIMATED_WORDS_PER_MINUTE || 141);
-    const plan = await createReelPlan(generationPrompt, audience, tone, wordsPerMinute);
-    const usage = plan.usage || { geminiInputTokens: null, geminiOutputTokens: null, geminiTokens: null, usageComplete: false };
-    await recordGeminiUsageEvent({
+    usageEventId = await beginGeminiUsageEvent({
       workspaceId: access.context.workspace.id,
       requestId,
       sourceType: 'script_preview',
-      model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
-      status: 'succeeded',
-      ...usage,
+      model,
     });
+  } catch (error) {
+    logApiFailure(requestId, '/api/generate/preview usage reservation', error);
+    return NextResponse.json({
+      error: 'SCRIPT_PREVIEW_USAGE_UNAVAILABLE',
+      message: 'Usage tracking is temporarily unavailable, so Gemini was not called. Please try again.',
+      requestId,
+    }, { status: 503 });
+  }
+
+  let plan: Awaited<ReturnType<typeof createReelPlan>>;
+  try {
+    const wordsPerMinute = Number(process.env.ELEVENLABS_ESTIMATED_WORDS_PER_MINUTE || 141);
+    plan = await createReelPlan(generationPrompt, audience, tone, wordsPerMinute);
+  } catch (error) {
+    try {
+      await finalizeGeminiUsageEvent({
+        workspaceId: access.context.workspace.id,
+        eventId: usageEventId,
+        status: 'failed',
+        ...(error instanceof GeminiPlanGenerationError
+          ? error.usage
+          : { geminiInputTokens: null, geminiOutputTokens: null, geminiTokens: null, usageComplete: false }),
+      });
+    } catch (usageError) {
+      logApiFailure(requestId, '/api/generate/preview usage finalization', usageError);
+      return NextResponse.json({
+        error: 'SCRIPT_PREVIEW_USAGE_UNAVAILABLE',
+        message: 'The script could not be prepared and its usage record is still pending. Please try again later.',
+        requestId,
+      }, { status: 503 });
+    }
+
+    if (error instanceof GeminiPlanGenerationError) {
+      logApiFailure(requestId, '/api/generate/preview Gemini', error);
+      return NextResponse.json({
+        error: 'SCRIPT_PREVIEW_FAILED',
+        message: error.message,
+        requestId,
+      }, { status: 422 });
+    }
+
+    logApiFailure(requestId, '/api/generate/preview POST', error);
+    return NextResponse.json({
+      error: 'SCRIPT_PREVIEW_UNAVAILABLE',
+      message: 'Could not prepare this script preview. Your approved prompt is still here; try again.',
+      requestId,
+    }, { status: 503 });
+  }
+
+  try {
+    await finalizeGeminiUsageEvent({
+      workspaceId: access.context.workspace.id,
+      eventId: usageEventId,
+      status: 'succeeded',
+      ...(plan.usage || { geminiInputTokens: null, geminiOutputTokens: null, geminiTokens: null, usageComplete: false }),
+    });
+  } catch (error) {
+    logApiFailure(requestId, '/api/generate/preview usage finalization', error);
+    return NextResponse.json({
+      error: 'SCRIPT_PREVIEW_USAGE_UNAVAILABLE',
+      message: 'The script was prepared, but its usage record is still pending. Please try again later.',
+      requestId,
+    }, { status: 503 });
+  }
+
+  try {
     const saved = await createWorkspacePlanPreview({
       workspaceId: access.context.workspace.id,
       userId: access.context.user.id,
@@ -82,33 +153,7 @@ export async function POST(request: Request) {
       requestId,
     }, { headers: { 'cache-control': 'private, no-store' } });
   } catch (error) {
-    if (error instanceof GeminiPlanGenerationError) {
-      try {
-        await recordGeminiUsageEvent({
-          workspaceId: access.context.workspace.id,
-          requestId,
-          sourceType: 'script_preview',
-          model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
-          status: 'failed',
-          ...error.usage,
-        });
-      } catch (usageError) {
-        logApiFailure(requestId, '/api/generate/preview usage event', usageError);
-        return NextResponse.json({
-          error: 'SCRIPT_PREVIEW_USAGE_UNAVAILABLE',
-          message: 'The script could not be prepared and its usage could not be recorded. Please try again.',
-          requestId,
-        }, { status: 503 });
-      }
-      logApiFailure(requestId, '/api/generate/preview Gemini', error);
-      return NextResponse.json({
-        error: 'SCRIPT_PREVIEW_FAILED',
-        message: error.message,
-        requestId,
-      }, { status: 422 });
-    }
-
-    logApiFailure(requestId, '/api/generate/preview POST', error);
+    logApiFailure(requestId, '/api/generate/preview save', error);
     return NextResponse.json({
       error: 'SCRIPT_PREVIEW_UNAVAILABLE',
       message: 'Could not save this script preview. Your approved prompt is still here; try again.',

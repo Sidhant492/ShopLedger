@@ -744,17 +744,47 @@ export async function updateGenerationUsage(input: {
   await jobs.updateOne(filter, { $set: set });
 }
 
-export async function recordGeminiUsageEvent(input: {
+export async function beginGeminiUsageEvent(input: {
   workspaceId: string;
   requestId: string;
-  sourceType?: 'prompt_refinement' | 'script_preview';
+  sourceType: 'prompt_refinement' | 'script_preview';
   model: string;
+}) {
+  const eventId = new ObjectId();
+  await (await getMongoDb()).collection('usage_events').insertOne({
+    _id: eventId,
+    workspaceId: toObjectId(input.workspaceId),
+    sourceJobId: eventId,
+    sourceType: input.sourceType,
+    sourceRequestId: input.requestId,
+    provider: 'gemini',
+    model: input.model,
+    createdAt: new Date(),
+    status: 'pending',
+    mode: input.sourceType,
+    usage: {
+      geminiInputTokens: null,
+      geminiOutputTokens: null,
+      geminiTokens: null,
+      elevenlabsCharacters: 0,
+      estimatedCost: null,
+      currency: null,
+      costEstimateComplete: false,
+    },
+  });
+  return eventId.toHexString();
+}
+
+export async function finalizeGeminiUsageEvent(input: {
+  workspaceId: string;
+  eventId: string;
   status: 'succeeded' | 'failed';
   geminiInputTokens: number | null;
   geminiOutputTokens: number | null;
   geminiTokens: number | null;
   usageComplete?: boolean;
 }) {
+  if (!ObjectId.isValid(input.eventId)) throw new Error('Invalid Gemini usage event identifier.');
   const readRate = (name: string) => {
     const value = process.env[name]?.trim() || '';
     if (!value) return null;
@@ -771,29 +801,21 @@ export async function recordGeminiUsageEvent(input: {
   const estimatedCost = complete
     ? Math.round((Number(inputTokens) * inputRate / 1_000_000 + Number(outputTokens) * outputRate / 1_000_000) * 1e8) / 1e8
     : null;
-  const eventId = new ObjectId();
-
-  await (await getMongoDb()).collection('usage_events').insertOne({
-    _id: eventId,
-    workspaceId: toObjectId(input.workspaceId),
-    sourceJobId: eventId,
-    sourceType: input.sourceType || 'prompt_refinement',
-    sourceRequestId: input.requestId,
-    provider: 'gemini',
-    model: input.model,
-    createdAt: new Date(),
-    status: input.status,
-    mode: 'prompt_refinement',
-    usage: {
-      geminiInputTokens: inputTokens,
-      geminiOutputTokens: outputTokens,
-      geminiTokens: input.geminiTokens,
-      elevenlabsCharacters: 0,
-      estimatedCost,
-      currency: complete ? 'USD' : null,
-      costEstimateComplete: complete,
-    },
-  });
+  const db = await getMongoDb();
+  const result = await db.collection('usage_events').updateOne(
+    { _id: toObjectId(input.eventId), workspaceId: toObjectId(input.workspaceId), provider: 'gemini' },
+    { $set: {
+      status: input.status,
+      updatedAt: new Date(),
+      'usage.geminiInputTokens': inputTokens,
+      'usage.geminiOutputTokens': outputTokens,
+      'usage.geminiTokens': input.geminiTokens,
+      'usage.estimatedCost': estimatedCost,
+      'usage.currency': complete ? 'USD' : null,
+      'usage.costEstimateComplete': complete,
+    } },
+  );
+  if (!result.matchedCount) throw new Error('The reserved Gemini usage event could not be finalized.');
 }
 
 export type LocalMediaInput = {
